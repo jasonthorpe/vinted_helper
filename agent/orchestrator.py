@@ -1,8 +1,10 @@
 """Main orchestrator that ties all components together."""
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
+import httpx
 from rich.console import Console
 
 from agent.email_parser import EmailParser, ParsedReceipt
@@ -11,9 +13,12 @@ from credentials.manager import get_or_prompt
 from db.models import Database
 from email_poller.base import FetchedEmail
 from email_poller.gmail import GmailPoller
+from vendors.generic import download_with_browser_agent
 from vendors.registry import get_downloader
 from zoho.client import ZohoClient
 from zoho.expense_matcher import ExpenseMatcher
+
+logger = logging.getLogger(__name__)
 
 console = Console()
 
@@ -168,7 +173,14 @@ class Orchestrator:
         parsed: ParsedReceipt,
         email_id: int,
     ) -> Path | None:
-        """Try to get a receipt file: from attachment, URL, or browser."""
+        """Try to get a receipt file, in priority order:
+
+        1. PDF attachment
+        2. Image attachment
+        3. Direct receipt URL from email (httpx download)
+        4. Vendor-specific Playwright downloader
+        5. Generic AI browser agent (browser-use) as last resort
+        """
         cfg.receipt_dir.mkdir(parents=True, exist_ok=True)
         base_name = f"{parsed.expense_date}_{parsed.vendor_key}_{parsed.amount}"
 
@@ -197,7 +209,17 @@ class Orchestrator:
                 )
                 return path
 
-        # 3. Try vendor-specific downloader (Playwright)
+        # 3. Try direct URL download (receipt link found in email body)
+        if parsed.receipt_url:
+            console.print(f"  Downloading receipt from URL: {parsed.receipt_url}")
+            path = await self._download_from_url(parsed.receipt_url, base_name)
+            if path:
+                self.db.log_download(
+                    email_id, parsed.vendor_key, str(path), path.stat().st_size
+                )
+                return path
+
+        # 4. Try vendor-specific downloader (Playwright)
         downloader_cls = get_downloader(parsed.vendor_key)
         if downloader_cls:
             console.print(
@@ -218,12 +240,58 @@ class Orchestrator:
                     return receipt_path
             except Exception as e:
                 console.print(f"  [red]Download failed: {e}[/red]")
-        else:
-            console.print(
-                f"  [yellow]No downloader registered for '{parsed.vendor_key}'.[/yellow]"
-            )
+
+        # 5. Generic AI browser agent as last resort
+        console.print(
+            f"  [cyan]Trying AI browser agent for '{parsed.vendor}'...[/cyan]"
+        )
+        try:
+            creds = get_or_prompt(parsed.vendor_key, parsed.vendor)
+            receipt_path = await download_with_browser_agent(parsed, creds)
+            if receipt_path:
+                console.print(f"  AI agent downloaded: {receipt_path.name}")
+                self.db.log_download(
+                    email_id,
+                    parsed.vendor_key,
+                    str(receipt_path),
+                    receipt_path.stat().st_size,
+                )
+                return receipt_path
+        except Exception as e:
+            console.print(f"  [red]AI browser agent failed: {e}[/red]")
 
         return None
+
+    async def _download_from_url(
+        self, url: str, base_name: str
+    ) -> Path | None:
+        """Download a receipt directly from a URL found in the email."""
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
+                resp = await client.get(url)
+                resp.raise_for_status()
+
+                content_type = resp.headers.get("content-type", "")
+
+                if "application/pdf" in content_type:
+                    ext = "pdf"
+                elif "image/png" in content_type:
+                    ext = "png"
+                elif "image/jpeg" in content_type:
+                    ext = "jpeg"
+                else:
+                    # Not a direct file download - skip (vendor downloader will handle)
+                    console.print("  [dim]URL is not a direct file download, skipping.[/dim]")
+                    return None
+
+                path = cfg.receipt_dir / f"{base_name}.{ext}"
+                path.write_bytes(resp.content)
+                console.print(f"  Downloaded from URL: {path.name}")
+                return path
+
+        except Exception as e:
+            console.print(f"  [yellow]URL download failed: {e}[/yellow]")
+            return None
 
     async def _run_vendor_download(
         self,
